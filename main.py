@@ -1,471 +1,465 @@
 #!/usr/bin/env python3
-"""news-image-20261127 -- draws a one-page newspaper front page that sums up
-the world news of Friday 27 November 2026 and writes it to /output/entry.png.
+'''news-image-20261127 -- a one-page newspaper front page summing up the
+world news of Friday 27 November 2026, rendered as a 1024x1024 PNG.
 
-Pure Python 3 standard library: the raster canvas, the 5x7 bitmap font, the
-pictograms and the PNG encoder are all written here from scratch. No network,
-no clock, no randomness -- the same input always produces the same bytes.
-"""
+Everything is drawn by this file alone: the raster sheet, a small bitmap
+typeface, the six story illustrations and the PNG writer are all written
+here with the Python 3 standard library. No network access, no clock, no
+randomness, so the same run always writes the same bytes.
 
-import binascii
-import math
-import os
-import struct
-import zlib
+Run:  MAKEFUN_OUTPUT_DIR=out python3 main.py   ->   out/entry.png
+'''
 
-W, H = 1024, 1024
+import math, os, struct
+from binascii import crc32
+from zlib import compress as _pack
 
-PAPER = (248, 244, 235)   # warm newsprint
-INK = (16, 16, 16)        # headline black
-RED = (178, 40, 30)       # accent red
-BLUE = (28, 76, 134)      # accent blue
-GREEN = (34, 110, 72)     # secondary accent
-GREY = (98, 94, 86)       # secondary text
-LIGHT = (232, 226, 213)   # panel background
-RULE = (122, 116, 104)    # thin rules
+SIDE = 1024
 
-# ---------------------------------------------------------------- canvas
-CANVAS = bytearray(W * H * 3)
-for _i in range(W * H):
-    CANVAS[_i * 3] = PAPER[0]
-    CANVAS[_i * 3 + 1] = PAPER[1]
-    CANVAS[_i * 3 + 2] = PAPER[2]
-
-
-def px(x, y, c):
-    if 0 <= x < W and 0 <= y < H:
-        i = (y * W + x) * 3
-        CANVAS[i] = c[0]
-        CANVAS[i + 1] = c[1]
-        CANVAS[i + 2] = c[2]
-
-
-def rect(x, y, w, h, c):
-    for yy in range(y, y + h):
-        if 0 <= yy < H:
-            for xx in range(w):
-                if 0 <= x + xx < W:
-                    i = (yy * W + x + xx) * 3
-                    CANVAS[i] = c[0]
-                    CANVAS[i + 1] = c[1]
-                    CANVAS[i + 2] = c[2]
-
-
-def hline(x, y, w, c, t=1):
-    for k in range(t):
-        rect(x, y + k, w, 1, c)
-
-
-def vline(x, y, h, c, t=1):
-    for k in range(t):
-        rect(x + k, y, 1, h, c)
-
-
-def line(x0, y0, x1, y1, c):
-    dx = abs(x1 - x0)
-    dy = -abs(y1 - y0)
-    sx = 1 if x0 < x1 else -1
-    sy = 1 if y0 < y1 else -1
-    err = dx + dy
-    while True:
-        px(x0, y0, c)
-        if x0 == x1 and y0 == y1:
-            return
-        e2 = 2 * err
-        if e2 >= dy:
-            err += dy
-            x0 += sx
-        if e2 <= dx:
-            err += dx
-            y0 += sy
-
-
-def circle(cx, cy, r, c, fill=False):
-    if fill:
-        for yy in range(-r, r + 1):
-            half = int(math.sqrt(max(0, r * r - yy * yy)))
-            rect(cx - half, cy + yy, half * 2 + 1, 1, c)
-        return
-    x, y, d = 0, r, 3 - 2 * r
-    while x <= y:
-        for sx, sy in ((x, y), (y, x), (-x, y), (-y, x),
-                       (x, -y), (y, -x), (-x, -y), (-y, -x)):
-            px(cx + sx, cy + sy, c)
-        if d < 0:
-            d += 4 * x + 6
-        else:
-            d += 4 * (x - y) + 10
-            y -= 1
-        x += 1
-
-
-def ellipse(cx, cy, rx, ry, c):
-    steps = 160
-    for k in range(steps):
-        a = 2 * math.pi * k / steps
-        px(cx + int(rx * math.cos(a)), cy + int(ry * math.sin(a)), c)
-
-
-def poly(points, c):
-    for a, b in zip(points, points[1:] + points[:1]):
-        line(a[0], a[1], b[0], b[1], c)
-
-
-def fill_poly(points, c):
-    ys = [p[1] for p in points]
-    for y in range(min(ys), max(ys) + 1):
-        xs = []
-        n = len(points)
-        for i in range(n):
-            x0, y0 = points[i]
-            x1, y1 = points[(i + 1) % n]
-            if (y0 <= y < y1) or (y1 <= y < y0):
-                xs.append(x0 + (y - y0) * (x1 - x0) / (y1 - y0))
-        xs.sort()
-        for k in range(0, len(xs) - 1, 2):
-            rect(int(xs[k]), y, max(1, int(xs[k + 1]) - int(xs[k])), 1, c)
-
-
-# ---------------------------------------------------------------- 5x7 font
-# Each glyph: 7 rows of 5 bits, top row first.
-FONT = {
-    'A': ("01110", "10001", "10001", "11111", "10001", "10001", "10001"),
-    'B': ("11110", "10001", "10001", "11110", "10001", "10001", "11110"),
-    'C': ("01110", "10001", "10000", "10000", "10000", "10001", "01110"),
-    'D': ("11110", "10001", "10001", "10001", "10001", "10001", "11110"),
-    'E': ("11111", "10000", "10000", "11110", "10000", "10000", "11111"),
-    'F': ("11111", "10000", "10000", "11110", "10000", "10000", "10000"),
-    'G': ("01110", "10001", "10000", "10111", "10001", "10001", "01111"),
-    'H': ("10001", "10001", "10001", "11111", "10001", "10001", "10001"),
-    'I': ("01110", "00100", "00100", "00100", "00100", "00100", "01110"),
-    'J': ("00111", "00010", "00010", "00010", "00010", "10010", "01100"),
-    'K': ("10001", "10010", "10100", "11000", "10100", "10010", "10001"),
-    'L': ("10000", "10000", "10000", "10000", "10000", "10000", "11111"),
-    'M': ("10001", "11011", "10101", "10101", "10001", "10001", "10001"),
-    'N': ("10001", "11001", "10101", "10011", "10001", "10001", "10001"),
-    'O': ("01110", "10001", "10001", "10001", "10001", "10001", "01110"),
-    'P': ("11110", "10001", "10001", "11110", "10000", "10000", "10000"),
-    'Q': ("01110", "10001", "10001", "10001", "10101", "10010", "01101"),
-    'R': ("11110", "10001", "10001", "11110", "10100", "10010", "10001"),
-    'S': ("01111", "10000", "10000", "01110", "00001", "00001", "11110"),
-    'T': ("11111", "00100", "00100", "00100", "00100", "00100", "00100"),
-    'U': ("10001", "10001", "10001", "10001", "10001", "10001", "01110"),
-    'V': ("10001", "10001", "10001", "10001", "10001", "01010", "00100"),
-    'W': ("10001", "10001", "10001", "10101", "10101", "10101", "01010"),
-    'X': ("10001", "10001", "01010", "00100", "01010", "10001", "10001"),
-    'Y': ("10001", "10001", "01010", "00100", "00100", "00100", "00100"),
-    'Z': ("11111", "00001", "00010", "00100", "01000", "10000", "11111"),
-    '0': ("01110", "10001", "10011", "10101", "11001", "10001", "01110"),
-    '1': ("00100", "01100", "00100", "00100", "00100", "00100", "01110"),
-    '2': ("01110", "10001", "00001", "00110", "01000", "10000", "11111"),
-    '3': ("11111", "00010", "00100", "00010", "00001", "10001", "01110"),
-    '4': ("00010", "00110", "01010", "10010", "11111", "00010", "00010"),
-    '5': ("11111", "10000", "11110", "00001", "00001", "10001", "01110"),
-    '6': ("00110", "01000", "10000", "11110", "10001", "10001", "01110"),
-    '7': ("11111", "00001", "00010", "00100", "01000", "01000", "01000"),
-    '8': ("01110", "10001", "10001", "01110", "10001", "10001", "01110"),
-    '9': ("01110", "10001", "10001", "01111", "00001", "00010", "01100"),
-    ' ': ("00000", "00000", "00000", "00000", "00000", "00000", "00000"),
-    '.': ("00000", "00000", "00000", "00000", "00000", "01100", "01100"),
-    ',': ("00000", "00000", "00000", "00000", "01100", "00100", "01000"),
-    '-': ("00000", "00000", "00000", "01110", "00000", "00000", "00000"),
-    "'": ("00100", "00100", "01000", "00000", "00000", "00000", "00000"),
-    ':': ("00000", "01100", "00000", "00000", "00000", "01100", "00000"),
-    ';': ("00000", "01100", "00000", "00000", "01100", "00100", "01000"),
-    '!': ("00100", "00100", "00100", "00100", "00100", "00000", "00100"),
-    '?': ("01110", "10001", "00001", "00110", "00100", "00000", "00100"),
-    '%': ("11001", "11010", "00010", "00100", "01000", "01011", "10011"),
-    '/': ("00001", "00010", "00010", "00100", "01000", "01000", "10000"),
-    '(': ("00010", "00100", "01000", "01000", "01000", "00100", "00010"),
-    ')': ("01000", "00100", "00010", "00010", "00010", "00100", "01000"),
-    '&': ("01100", "10010", "10100", "01000", "10101", "10010", "01101"),
-    '+': ("00000", "00100", "00100", "11111", "00100", "00100", "00000"),
-    '=': ("00000", "00000", "11111", "00000", "11111", "00000", "00000"),
-    '"': ("01010", "01010", "00000", "00000", "00000", "00000", "00000"),
-    '$': ("00100", "01111", "10100", "01110", "00101", "11110", "00100"),
-    '*': ("00000", "10101", "01110", "10101", "00000", "00000", "00000"),
-    '<': ("00010", "00100", "01000", "10000", "01000", "00100", "00010"),
-    '>': ("01000", "00100", "00010", "00001", "00010", "00100", "01000"),
+PALETTE = {
+    "paper": (248, 244, 235),
+    "ink": (16, 16, 16),
+    "red": (178, 40, 30),
+    "blue": (28, 76, 134),
+    "green": (34, 110, 72),
+    "grey": (98, 94, 86),
+    "panel": (232, 226, 213),
+    "rule": (122, 116, 104),
 }
 
 
-def text_w(s, scale):
-    return len(s) * 6 * scale - scale
+class Sheet:
+    """A raster page: one bytearray per scanline, three bytes per pixel."""
+
+    def __init__(self, side=SIDE):
+        self.side = side
+        base = PALETTE["paper"]
+        self.rows = [bytearray(base) * side for _ in range(side)]
+
+    def dot(self, x, y, colour):
+        if 0 <= x < self.side and 0 <= y < self.side:
+            at = x * 3
+            self.rows[y][at] = colour[0]
+            self.rows[y][at + 1] = colour[1]
+            self.rows[y][at + 2] = colour[2]
+
+    def box(self, x, y, w, h, colour):
+        x0 = max(0, x)
+        x1 = min(self.side, x + w)
+        if x1 <= x0:
+            return
+        fill = bytes(colour) * (x1 - x0)
+        for yy in range(max(0, y), min(self.side, y + h)):
+            self.rows[yy][x0 * 3:x1 * 3] = fill
+
+    def hbar(self, x, y, w, colour, thick=1):
+        for k in range(thick):
+            self.box(x, y + k, w, 1, colour)
+
+    def vbar(self, x, y, h, colour, thick=1):
+        for k in range(thick):
+            self.box(x + k, y, 1, h, colour)
+
+    def seg(self, x0, y0, x1, y1, colour):
+        dx = abs(x1 - x0)
+        dy = -abs(y1 - y0)
+        sx = 1 if x0 < x1 else -1
+        sy = 1 if y0 < y1 else -1
+        err = dx + dy
+        while True:
+            self.dot(x0, y0, colour)
+            if x0 == x1 and y0 == y1:
+                return
+            twice = 2 * err
+            if twice >= dy:
+                err += dy
+                x0 += sx
+            if twice <= dx:
+                err += dx
+                y0 += sy
+
+    def ring(self, cx, cy, r, colour):
+        x, y, d = 0, r, 3 - 2 * r
+        while x <= y:
+            for ox, oy in ((x, y), (y, x), (-x, y), (-y, x),
+                           (x, -y), (y, -x), (-x, -y), (-y, -x)):
+                self.dot(cx + ox, cy + oy, colour)
+            if d < 0:
+                d += 4 * x + 6
+            else:
+                d += 4 * (x - y) + 10
+                y -= 1
+            x += 1
+
+    def disc(self, cx, cy, r, colour):
+        for dy in range(-r, r + 1):
+            half = int((r * r - dy * dy) ** 0.5)
+            self.box(cx - half, cy + dy, half * 2 + 1, 1, colour)
+
+    def outline(self, pts, colour):
+        for a, b in zip(pts, pts[1:] + pts[:1]):
+            self.seg(a[0], a[1], b[0], b[1], colour)
+
+    def fillpoly(self, pts, colour):
+        top = min(p[1] for p in pts)
+        bottom = max(p[1] for p in pts)
+        n = len(pts)
+        for y in range(top, bottom + 1):
+            hits = []
+            for i in range(n):
+                x0, y0 = pts[i]
+                x1, y1 = pts[(i + 1) % n]
+                if (y0 <= y < y1) or (y1 <= y < y0):
+                    hits.append(x0 + (y - y0) * (x1 - x0) / (y1 - y0))
+            hits.sort()
+            for k in range(0, len(hits) - 1, 2):
+                self.box(int(hits[k]), y,
+                         max(1, int(hits[k + 1]) - int(hits[k])), 1, colour)
 
 
-def draw_text(x, y, s, scale, c):
-    s = s.upper()
-    cx = x
-    for ch in s:
-        glyph = FONT.get(ch, FONT['?'])
-        for row in range(7):
-            bits = glyph[row]
-            for col in range(5):
-                if bits[col] == '1':
-                    rect(cx + col * scale, y + row * scale, scale, scale, c)
-        cx += 6 * scale
-    return cx
+# ------------------------------------------------------------------ typeface
+# A 5-wide, 7-tall bitmap face. Each glyph is seven row masks, top row
+# first; bit 4 is the leftmost column, bit 0 the rightmost.
+GLYPHS = {
+    "A": (14, 17, 17, 31, 17, 17, 17),
+    "B": (30, 17, 17, 30, 17, 17, 30),
+    "C": (14, 17, 16, 16, 16, 17, 14),
+    "D": (30, 17, 17, 17, 17, 17, 30),
+    "E": (31, 16, 16, 30, 16, 16, 31),
+    "F": (31, 16, 16, 30, 16, 16, 16),
+    "G": (14, 17, 16, 23, 17, 17, 15),
+    "H": (17, 17, 17, 31, 17, 17, 17),
+    "I": (14, 4, 4, 4, 4, 4, 14),
+    "J": (7, 2, 2, 2, 2, 18, 12),
+    "K": (17, 18, 20, 24, 20, 18, 17),
+    "L": (16, 16, 16, 16, 16, 16, 31),
+    "M": (17, 27, 21, 21, 17, 17, 17),
+    "N": (17, 25, 21, 19, 17, 17, 17),
+    "O": (14, 17, 17, 17, 17, 17, 14),
+    "P": (30, 17, 17, 30, 16, 16, 16),
+    "Q": (14, 17, 17, 17, 21, 18, 13),
+    "R": (30, 17, 17, 30, 20, 18, 17),
+    "S": (15, 16, 16, 14, 1, 1, 30),
+    "T": (31, 4, 4, 4, 4, 4, 4),
+    "U": (17, 17, 17, 17, 17, 17, 14),
+    "V": (17, 17, 17, 17, 17, 10, 4),
+    "W": (17, 17, 17, 21, 21, 21, 10),
+    "X": (17, 17, 10, 4, 10, 17, 17),
+    "Y": (17, 17, 10, 4, 4, 4, 4),
+    "Z": (31, 1, 2, 4, 8, 16, 31),
+    "0": (14, 17, 19, 21, 25, 17, 14),
+    "1": (4, 12, 4, 4, 4, 4, 14),
+    "2": (14, 17, 1, 6, 8, 16, 31),
+    "3": (31, 2, 4, 2, 1, 17, 14),
+    "4": (2, 6, 10, 18, 31, 2, 2),
+    "5": (31, 16, 30, 1, 1, 17, 14),
+    "6": (6, 8, 16, 30, 17, 17, 14),
+    "7": (31, 1, 2, 4, 8, 8, 8),
+    "8": (14, 17, 17, 14, 17, 17, 14),
+    "9": (14, 17, 17, 15, 1, 2, 12),
+    " ": (0, 0, 0, 0, 0, 0, 0),
+    ".": (0, 0, 0, 0, 0, 12, 12),
+    ",": (0, 0, 0, 0, 12, 4, 8),
+    "-": (0, 0, 0, 14, 0, 0, 0),
+    "'": (4, 4, 8, 0, 0, 0, 0),
+    ":": (0, 12, 0, 0, 0, 12, 0),
+    ";": (0, 12, 0, 0, 12, 4, 8),
+    "!": (4, 4, 4, 4, 4, 0, 4),
+    "?": (14, 17, 1, 6, 4, 0, 4),
+    "%": (25, 26, 2, 4, 8, 11, 19),
+    "/": (1, 2, 2, 4, 8, 8, 16),
+    "(": (2, 4, 8, 8, 8, 4, 2),
+    ")": (8, 4, 2, 2, 2, 4, 8),
+    "&": (12, 18, 20, 8, 21, 18, 13),
+    "+": (0, 4, 4, 31, 4, 4, 0),
+    "=": (0, 0, 31, 0, 31, 0, 0),
+    '"': (10, 10, 0, 0, 0, 0, 0),
+    "$": (4, 15, 20, 14, 5, 30, 4),
+    "*": (0, 21, 14, 21, 0, 0, 0),
+    "<": (2, 4, 8, 16, 8, 4, 2),
+    ">": (8, 4, 2, 1, 2, 4, 8),
+}
+UNKNOWN = GLYPHS["?"]
 
 
-def draw_centered(y, s, scale, c):
-    draw_text((W - text_w(s, scale)) // 2, y, s, scale, c)
+def measure(text, size):
+    return len(text) * 6 * size - size
 
 
-def wrap(s, max_w, scale):
-    lines, cur = [], ""
-    for word in s.split(" "):
-        trial = word if not cur else cur + " " + word
-        if text_w(trial, scale) <= max_w or not cur:
-            cur = trial
-        else:
-            lines.append(cur)
-            cur = word
-    if cur:
-        lines.append(cur)
-    return lines
+def put_text(sheet, x, y, text, size, colour):
+    cursor = x
+    for ch in text.upper():
+        rows = GLYPHS.get(ch, UNKNOWN)
+        for r in range(7):
+            mask = rows[r]
+            for c in range(5):
+                if mask >> (4 - c) & 1:
+                    sheet.box(cursor + c * size, y + r * size,
+                              size, size, colour)
+        cursor += 6 * size
+    return cursor
 
 
-def para(x, y, s, max_w, scale, c, leading=None):
-    lh = leading if leading is not None else 9 * scale
-    for ln in wrap(s, max_w, scale):
-        draw_text(x, y, ln, scale, c)
-        y += lh
-    return y
+def put_centred(sheet, y, text, size, colour):
+    put_text(sheet, (SIDE - measure(text, size)) // 2, y, text, size, colour)
 
 
-# ---------------------------------------------------------------- pictograms
-def draw_drone(cx, cy, w):
-    # quadcopter drone seen from the front, dark silhouette with red eye
-    rect(cx - 40, cy - 8, 80, 16, INK)
-    circle(cx, cy, 7, RED, fill=True)
-    for dx in (-66, 66):
-        line(cx - 34, cy - 4, cx + dx, cy - 22, INK)
-        hline(cx + dx - 24, cy - 26, 48, INK, 3)
-        circle(cx + dx, cy - 24, 4, GREY, fill=True)
-    for dx in (-66, 66):
-        line(cx - 34, cy + 4, cx + dx, cy + 22, INK)
-        hline(cx + dx - 24, cy + 22, 48, INK, 3)
-    # blast lines below
-    for dx in (-40, -14, 14, 40):
-        line(cx + dx, cy + 34, cx + dx, cy + 52, RED)
-
-
-def draw_tariff(cx, cy, w, h):
-    # rising tariff bars with a red percent wall
-    vline(cx - w // 2, cy - h // 2, h, INK, 2)
-    hline(cx - w // 2, cy + h // 2, w, INK, 2)
-    bars = [18, 30, 44, 58]
-    for k, bh in enumerate(bars):
-        bx = cx - w // 2 + 14 + k * 38
-        rect(bx, cy + h // 2 - bh, 26, bh, BLUE if k < 3 else RED)
-    # rising arrow kept inside the axes
-    line(cx - w // 2 + 12, cy + h // 2 - 22, cx + w // 2 - 12, cy - h // 2 + 12, RED)
-    line(cx - w // 2 + 12, cy + h // 2 - 21, cx + w // 2 - 12, cy - h // 2 + 13, RED)
-    fill_poly([(cx + w // 2 - 12, cy - h // 2 + 12), (cx + w // 2 - 28, cy - h // 2 + 10),
-               (cx + w // 2 - 14, cy - h // 2 + 26)], RED)
-
-
-def draw_rubble(cx, cy, w):
-    # a shelled apartment block: standing wall, fallen slab, dust
-    wx = cx - w // 2
-    fill_poly([(wx, cy), (wx, cy - 40), (wx + 22, cy - 32),
-               (wx + 36, cy - 42), (wx + w // 2 - 8, cy - 30),
-               (wx + w // 2 - 8, cy)], INK)
-    for k in range(3):
-        rect(wx + 8, cy - 28 + k * 10, w // 2 - 24, 4, PAPER)
-    fill_poly([(cx - 4, cy), (cx + w // 2, cy - 22), (cx + w // 2, cy - 8),
-               (cx + 12, cy + 2)], GREY)
-    poly([(cx - 4, cy), (cx + w // 2, cy - 22), (cx + w // 2, cy - 8),
-          (cx + 12, cy + 2)], INK)
-    line(cx - w // 2, cy + 8, cx + w // 2, cy + 8, INK)
-    for dx in (-20, -6, 10, 26):
-        circle(cx + dx, cy + 14, 3, GREY, fill=True)
-
-
-def draw_missile(cx, cy, w):
-    # ballistic missile, nose up, kept inside a +/-40 px box so it never
-    # touches the body text below it
-    fill_poly([(cx - 10, cy + 16), (cx - 10, cy - 20), (cx, cy - 36),
-               (cx + 10, cy - 20), (cx + 10, cy + 16)], BLUE)
-    fill_poly([(cx, cy - 36), (cx + 10, cy - 20), (cx - 10, cy - 20)], RED)
-    rect(cx - 12, cy - 4, 24, 4, PAPER)
-    fill_poly([(cx - 10, cy + 16), (cx - 24, cy + 28), (cx - 10, cy + 26)], BLUE)
-    fill_poly([(cx + 10, cy + 16), (cx + 24, cy + 28), (cx + 10, cy + 26)], BLUE)
-    fill_poly([(cx - 5, cy + 16), (cx, cy + 34), (cx + 5, cy + 16)], RED)
-    hline(cx - 30, cy + 38, 60, INK, 3)
-
-
-def draw_flags(cx, cy, w):
-    # two flags on poles (US stripes, Russian tricolour) over a podium,
-    # kept inside a +/-36 px box so it never touches the body text
-    for k, cols in enumerate(((RED, PAPER, BLUE), (PAPER, BLUE, RED))):
-        fx = cx - 58 + k * 62
-        line(fx, cy - 36, fx, cy + 12, INK)
-        for s in range(3):
-            rect(fx + 2, cy - 36 + s * 10, 44, 10, cols[s])
-        if k == 0:
-            rect(fx + 2, cy - 36, 20, 12, BLUE)
-    rect(cx - 52, cy + 12, 104, 6, INK)
-    rect(cx - 40, cy + 18, 80, 16, GREY)
-    line(cx - 20, cy + 18, cx - 26, cy + 6, INK)
-    circle(cx - 26, cy + 4, 4, INK, fill=True)
-
-
-def draw_virus(cx, cy, r):
-    # Ebola virion: spiked ball with a medical cross below
-    circle(cx, cy, r, GREEN)
-    for k in range(10):
-        a = 2 * math.pi * k / 10
-        x1 = cx + int((r - 2) * math.cos(a))
-        y1 = cy + int((r - 2) * math.sin(a))
-        x2 = cx + int((r + 9) * math.cos(a))
-        y2 = cy + int((r + 9) * math.sin(a))
-        line(x1, y1, x2, y2, GREEN)
-        circle(x2, y2, 3, GREEN, fill=True)
-    circle(cx - 8, cy - 6, 4, GREEN, fill=True)
-    circle(cx + 9, cy + 7, 4, GREEN, fill=True)
-    circle(cx + 6, cy - 10, 3, GREEN, fill=True)
-
-
-# ---------------------------------------------------------------- PNG encoder
-def _chunk(kind, data):
-    out = struct.pack(">I", len(data)) + kind + data
-    out += struct.pack(">I", binascii.crc32(kind + data) & 0xFFFFFFFF)
+def split_lines(text, max_width, size):
+    out, current = [], ""
+    for word in text.split(" "):
+        trial = word if not current else current + " " + word
+        if measure(trial, size) <= max_width or not current:
+            current = trial
+            continue
+        out.append(current)
+        current = word
+    if current:
+        out.append(current)
     return out
 
 
-def encode_png():
-    raw = bytearray()
-    prev = bytearray(W * 3)
-    for y in range(H):
-        row = CANVAS[y * W * 3:(y + 1) * W * 3]
-        if y == 0:
-            raw.append(0)
-            raw += row
-        else:
-            raw.append(2)  # Up filter
-            for i in range(W * 3):
-                raw.append((row[i] - prev[i]) & 0xFF)
-        prev = row
-    ihdr = struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0)
-    return (b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr)
-            + _chunk(b"IDAT", zlib.compress(bytes(raw), 9))
-            + _chunk(b"IEND", b""))
+def put_para(sheet, x, y, text, max_width, size, colour, gap=None):
+    step = gap if gap is not None else 9 * size
+    cursor_y = y
+    for ln in split_lines(text, max_width, size):
+        put_text(sheet, x, cursor_y, ln, size, colour)
+        cursor_y += step
+    return cursor_y
 
 
-# ---------------------------------------------------------------- the page
-def kicker(x, y, label, c=RED):
-    draw_text(x, y, label, 2, c)
-    return y + 16
+# ------------------------------------------------------------------ pictures
+def draw_drone(sheet, cx, cy):
+    # Quadcopter seen head-on: dark body, red eye, two rotor arms up and
+    # two down, with short red motion ticks underneath.
+    ink, red, grey = PALETTE["ink"], PALETTE["red"], PALETTE["grey"]
+    sheet.box(cx - 34, cy - 8, 68, 16, ink)
+    sheet.disc(cx, cy, 6, red)
+    for side in (-1, 1):
+        sheet.seg(cx + side * 30, cy - 6, cx + side * 58, cy - 34, ink)
+        sheet.hbar(cx + side * 58 - 20, cy - 38, 40, ink, 3)
+        sheet.disc(cx + side * 58, cy - 36, 3, grey)
+        sheet.seg(cx + side * 30, cy + 6, cx + side * 58, cy + 30, ink)
+        sheet.hbar(cx + side * 58 - 20, cy + 28, 40, ink, 3)
+        sheet.disc(cx + side * 58, cy + 30, 3, grey)
+    for dx in (-24, 0, 24):
+        sheet.vbar(cx + dx, cy + 22, 12, red, 2)
 
 
-def story(x, y, w, label, head, body, icon, head_scale=3):
-    kicker(x, y, label)
-    hy = y + 18
-    for ln in wrap(head, w, head_scale):
-        draw_text(x, hy, ln, head_scale, INK)
-        hy += 9 * head_scale + 2
-    iy = hy + 8
-    icon(x + w // 2, iy + 30)
-    by = iy + 70
-    para(x, by, body, w, 2, INK, leading=15)
-    return by
+def draw_bars(sheet, cx, cy):
+    # Tariff chart: four rising bars against an axis, red arrow climbing.
+    ink, blue, red = PALETTE["ink"], PALETTE["blue"], PALETTE["red"]
+    sheet.vbar(cx - 78, cy - 36, 74, ink, 2)
+    sheet.hbar(cx - 78, cy + 36, 156, ink, 2)
+    heights = (16, 26, 38, 52)
+    for k, bh in enumerate(heights):
+        bx = cx - 64 + k * 36
+        sheet.box(bx, cy + 36 - bh, 24, bh, blue if k < 3 else red)
+    sheet.seg(cx - 64, cy + 18, cx + 70, cy - 34, red)
+    sheet.fillpoly([(cx + 70, cy - 34), (cx + 52, cy - 36),
+                    (cx + 66, cy - 18)], red)
 
 
-def build():
-    # masthead
-    draw_centered(26, "THE WORLD TODAY", 8, INK)
-    hline(28, 96, W - 56, INK, 3)
-    draw_centered(108, "FRIDAY, 27 NOVEMBER 2026", 3, RED)
-    draw_text(28, 108, "ONE DAY - ONE PICTURE", 2, GREY)
-    r = "THE WORLD IN ONE PAGE"
-    draw_text(W - 28 - text_w(r, 2), 108, r, 2, GREY)
-    hline(28, 136, W - 56, INK, 1)
-    hline(28, 140, W - 56, INK, 3)
-
-    # ---- lead story: drone kills two Italians in Kuwait (full width band)
-    y = 158
-    rect(28, y, W - 56, 236, LIGHT)
-    hline(28, y, W - 56, INK, 2)
-    hline(28, y + 234, W - 56, INK, 2)
-    vline(28, y, 236, INK, 2)
-    vline(W - 30, y, 236, INK, 2)
-    gx = 28 + 130
-    draw_drone(gx, y + 118, 170)
-    tx = 28 + 250
-    kicker(tx, y + 16, "KUWAIT - DRONE STRIKE, 26 NOV")
-    hy = y + 36
-    for ln in ("DRONE KILLS TWO", "ITALIANS IN KUWAIT"):
-        draw_text(tx, hy, ln, 6, INK)
-        hy += 58
-    draw_text(tx, hy + 2, "ITALY BLAMES IRAN; TEHRAN DENIES IT", 3, RED)
-    para(tx, hy + 34, "Two Italian defence technicians, Rheinmetall staff "
-         "tending Kuwait's air-defence gear, are killed in a drone strike. "
-         "A Kuwaiti and a Pakistani are wounded.", W - 56 - 250 - 24, 2,
-         INK, leading=16)
-
-    # ---- row of two: tariffs + Gaza
-    y = 412
-    half = (W - 56 - 24) // 2
-    vline(28 + half + 12, y, 246, RULE, 1)
-    hline(28, y + 246, W - 56, RULE, 1)
-    story(28, y + 12, half, "TRADE - WASHINGTON",
-          "PARTNERS REJECT TRUMP TARIFFS",
-          "China, Japan and the EU reject new US tariffs on 14 economies. "
-          "China faces 20%, maybe 40%; the US-China trade truce runs to "
-          "10 January 2027.",
-          lambda cx, cy: draw_tariff(cx, cy, 170, 64))
-    story(28 + half + 24, y + 12, half, "GAZA",
-          "HAMAS WEIGHS REPLY AS ISRAEL STRIKES",
-          "At least 10 are killed in Gaza, including Hamas political "
-          "official Khaled Abu Nada. Netanyahu says about 80 militants "
-          "were killed in the past month; Israel holds about two-thirds "
-          "of Gaza.",
-          lambda cx, cy: draw_rubble(cx, cy, 150))
-
-    # ---- row of three: North Korea, Trump-Putin, Ebola
-    y = 674
-    third = (W - 56 - 48) // 3
-    for k in (1, 2):
-        vline(28 + third * k + 24 * k - 12, y, 256, RULE, 1)
-    hline(28, y + 256, W - 56, RULE, 1)
-    story(28, y + 12, third, "UKRAINE WAR - KYIV",
-          "NORTH KOREA HALTS ARMS FOR RUSSIA",
-          "Kyiv's HUR says Pyongyang paused missile and artillery "
-          "shipments, and is holding back on raising its troops in Russia "
-          "from 8,500 to 50,000.",
-          lambda cx, cy: draw_missile(cx, cy, 170), head_scale=2)
-    story(28 + third + 24, y + 12, third, "DIPLOMACY - SHENZHEN",
-          "TRUMP TO PUTIN: END THE AGGRESSION",
-          "Trump says he pressed Putin in Shenzhen to end the aggression "
-          "across Europe, after Russian strikes into Polish airspace; "
-          "NATO chief Rutte joins the call.",
-          lambda cx, cy: draw_flags(cx, cy, 170), head_scale=2)
-    story(28 + 2 * third + 48, y + 12, third, "HEALTH - DR CONGO",
-          "EBOLA PASSES 12,000 IN CONGO",
-          "The Ebola outbreak passes 12,021 cases and 5,904 deaths, the "
-          "fastest-growing on record. The rare Bundibugyo strain has no "
-          "approved vaccine or drug.",
-          lambda cx, cy: draw_virus(cx, cy, 28), head_scale=2)
-
-    # ---- footer strip: in brief (3 lines max, so nothing runs off the page)
-    y = 946
-    hline(28, y, W - 56, INK, 2)
-    draw_text(28, y + 10, "ALSO TODAY:", 2, RED)
-    para(28, y + 28, "De Cos is picked as the next ECB president. The EU "
-         "budget stalls over a EUR 45 BN loan for Ukraine. Houthis hit "
-         "the Jizan refinery, killing one. Britain contacts 100,000 "
-         "veterans. UNCTAD sees zero growth in seaborne trade.",
-         W - 56, 2, INK, leading=14)
+def draw_ruins(sheet, cx, cy):
+    # A shelled block: jagged standing wall, lit windows, a fallen slab.
+    ink, grey, paper = PALETTE["ink"], PALETTE["grey"], PALETTE["paper"]
+    wall = [(cx - 70, cy + 30), (cx - 70, cy - 28), (cx - 48, cy - 36),
+            (cx - 30, cy - 22), (cx - 8, cy - 34), (cx + 8, cy - 18),
+            (cx + 8, cy + 30)]
+    sheet.fillpoly(wall, ink)
+    for w in range(3):
+        sheet.box(cx - 58, cy - 18 + w * 14, 18, 5, paper)
+    slab = [(cx + 14, cy + 30), (cx + 58, cy + 6), (cx + 70, cy + 14),
+            (cx + 30, cy + 30)]
+    sheet.fillpoly(slab, grey)
+    sheet.outline(slab, ink)
+    sheet.hbar(cx - 70, cy + 34, 140, ink, 2)
+    for dx in (-46, -28, 4, 34):
+        sheet.disc(cx + dx, cy + 40, 3, grey)
 
 
-def main():
-    build()
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
-    os.makedirs(out_dir, exist_ok=True)
-    with open(os.path.join(out_dir, "entry.png"), "wb") as f:
-        f.write(encode_png())
+def draw_rocket(sheet, cx, cy):
+    # Ballistic missile climbing, nose up, flame below, ground line.
+    ink, blue, red = PALETTE["ink"], PALETTE["blue"], PALETTE["red"]
+    sheet.fillpoly([(cx, cy - 38), (cx - 9, cy - 16), (cx + 9, cy - 16)], red)
+    sheet.box(cx - 9, cy - 16, 18, 34, blue)
+    sheet.box(cx - 9, cy + 2, 18, 4, PALETTE["paper"])
+    sheet.fillpoly([(cx - 9, cy + 10), (cx - 22, cy + 26),
+                    (cx - 9, cy + 26)], blue)
+    sheet.fillpoly([(cx + 9, cy + 10), (cx + 22, cy + 26),
+                    (cx + 9, cy + 26)], blue)
+    sheet.fillpoly([(cx - 5, cy + 18), (cx, cy + 36), (cx + 5, cy + 18)], red)
+    sheet.hbar(cx - 32, cy + 40, 64, ink, 3)
+
+
+def draw_summit(sheet, cx, cy):
+    # Two striped flags on poles above a podium.
+    ink, red, blue = PALETTE["ink"], PALETTE["red"], PALETTE["blue"]
+    paper = PALETTE["paper"]
+    for k, stripes in enumerate(((red, paper, blue), (paper, blue, red))):
+        fx = cx - 52 + k * 60
+        sheet.vbar(fx, cy - 34, 48, ink, 2)
+        for band in range(3):
+            sheet.box(fx + 2, cy - 34 + band * 10, 40, 10, stripes[band])
+        sheet.disc(fx, cy - 36, 3, ink)
+    sheet.box(cx - 56, cy + 14, 112, 5, ink)
+    sheet.box(cx - 44, cy + 19, 88, 14, PALETTE["grey"])
+
+
+def draw_virus(sheet, cx, cy):
+    # A spiked virion: ringed body, eight spikes, inner dots.
+    green = PALETTE["green"]
+    sheet.ring(cx, cy, 24, green)
+    sheet.ring(cx, cy, 12, green)
+    for k in range(8):
+        a = 2 * math.pi * k / 8 + math.pi / 8
+        x1 = cx + int(22 * math.cos(a))
+        y1 = cy + int(22 * math.sin(a))
+        x2 = cx + int(33 * math.cos(a))
+        y2 = cy + int(33 * math.sin(a))
+        sheet.seg(x1, y1, x2, y2, green)
+        sheet.disc(x2, y2, 3, green)
+    sheet.disc(cx - 7, cy - 5, 4, green)
+    sheet.disc(cx + 8, cy + 6, 4, green)
+    sheet.disc(cx + 5, cy - 9, 3, green)
+
+
+# ------------------------------------------------------------------ PNG out
+def _chunk(kind, payload):
+    size = struct.pack(">I", len(payload))
+    tail = struct.pack(">I", crc32(kind + payload) & 0xFFFFFFFF)
+    return size + kind + payload + tail
+
+
+def to_png(sheet):
+    stream = bytearray()
+    for row in sheet.rows:
+        stream.append(0)
+        stream += row
+    head = struct.pack(">IIBBBBB", SIDE, SIDE, 8, 2, 0, 0, 0)
+    tail = _chunk(b"IEND", b"")
+    return (b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", head)
+            + _chunk(b"IDAT", _pack(bytes(stream), 9))
+            + tail)
+
+
+# ------------------------------------------------------------------ the page
+def masthead(sheet):
+    ink, red, grey = PALETTE["ink"], PALETTE["red"], PALETTE["grey"]
+    put_centred(sheet, 26, "THE WORLD TODAY", 8, ink)
+    sheet.hbar(28, 96, SIDE - 56, ink, 3)
+    put_centred(sheet, 108, "FRIDAY, 27 NOVEMBER 2026", 3, red)
+    put_text(sheet, 28, 108, "ONE DAY - ONE PICTURE", 2, grey)
+    right = "THE WORLD IN ONE PAGE"
+    put_text(sheet, SIDE - 28 - measure(right, 2), 108, right, 2, grey)
+    sheet.hbar(28, 136, SIDE - 56, ink, 1)
+    sheet.hbar(28, 140, SIDE - 56, ink, 3)
+
+
+def lead_story(sheet):
+    ink, red = PALETTE["ink"], PALETTE["red"]
+    top = 158
+    sheet.box(28, top, SIDE - 56, 236, PALETTE["panel"])
+    sheet.hbar(28, top, SIDE - 56, ink, 2)
+    sheet.hbar(28, top + 234, SIDE - 56, ink, 2)
+    sheet.vbar(28, top, 236, ink, 2)
+    sheet.vbar(SIDE - 30, top, 236, ink, 2)
+    draw_drone(sheet, 150, top + 118)
+    tx = 280
+    put_text(sheet, tx, top + 16, "KUWAIT - DRONE ATTACK, 26 NOV", 2, red)
+    head_y = top + 36
+    for ln in split_lines("DRONE KILLS TWO ITALIANS IN KUWAIT", 716, 6):
+        put_text(sheet, tx, head_y, ln, 6, ink)
+        head_y += 58
+    put_text(sheet, tx, head_y + 2, "ITALY POINTS AT IRAN - TEHRAN DENIES IT",
+             3, red)
+    put_para(sheet, tx, head_y + 34,
+             "Two Italian defence technicians on Rheinmetall duty, tending "
+             "Kuwait's air-defence sensors, die in a drone strike. A "
+             "Kuwaiti and a Pakistani are hurt.",
+             SIDE - 56 - 250 - 24, 2, ink, 16)
+
+
+def column(sheet, x, y, w, tag, headline, body, icon, head_size):
+    ink, red = PALETTE["ink"], PALETTE["red"]
+    put_text(sheet, x, y, tag, 2, red)
+    head_y = y + 18
+    for ln in split_lines(headline, w, head_size):
+        put_text(sheet, x, head_y, ln, head_size, ink)
+        head_y += 9 * head_size + 2
+    pic_y = head_y + 8
+    icon(sheet, x + w // 2, pic_y + 26)
+    put_para(sheet, x, pic_y + 76, body, w, 2, ink, 15)
+
+
+def assemble():
+    sheet = Sheet()
+    ink, red, rule = PALETTE["ink"], PALETTE["red"], PALETTE["rule"]
+    masthead(sheet)
+    lead_story(sheet)
+
+    # Row of two: tariffs, then Gaza.
+    row2 = 412
+    half = (SIDE - 56 - 24) // 2
+    sheet.vbar(28 + half + 12, row2, 246, rule, 1)
+    sheet.hbar(28, row2 + 246, SIDE - 56, rule, 1)
+    column(sheet, 28, row2 + 12, half, "TRADE - WASHINGTON",
+           "PARTNERS REJECT TRUMP TARIFFS",
+           "China, Japan and the EU push back on fresh US tariffs covering "
+           "14 economies. Beijing faces 20 percent, maybe 40; the truce "
+           "runs to 10 January 2027.",
+           draw_bars, 3)
+    column(sheet, 28 + half + 24, row2 + 12, half, "GAZA",
+           "HAMAS WEIGHS REPLY AS ISRAEL STRIKES",
+           "At least 10 are killed in Gaza, among them Hamas figure Khaled "
+           "Abu Nada. Israel says about 80 militants died in a month and "
+           "holds about two-thirds of Gaza.",
+           draw_ruins, 3)
+
+    # Row of three: North Korea, Trump-Putin, Ebola.
+    row3 = 674
+    third = (SIDE - 56 - 48) // 3
+    for k in range(1, 3):
+        sheet.vbar(28 + third * k + 24 * k - 12, row3, 256, rule, 1)
+    sheet.hbar(28, row3 + 256, SIDE - 56, rule, 1)
+    column(sheet, 28, row3 + 12, third, "UKRAINE WAR - KYIV",
+           "NORTH KOREA HALTS ARMS FOR RUSSIA",
+           "Ukraine's HUR says Pyongyang paused missile and artillery "
+           "deliveries, and is stalling a request to raise its troops in "
+           "Russia to 50,000.",
+           draw_rocket, 2)
+    column(sheet, 28 + third + 24, row3 + 12, third, "DIPLOMACY - SHENZHEN",
+           "TRUMP TO PUTIN: END THE AGGRESSION",
+           "Trump says he pressed Putin at Shenzhen to end the aggression "
+           "across Europe, after Russian strikes entered Polish airspace. "
+           "Rutte backs the call.",
+           draw_summit, 2)
+    column(sheet, 28 + 2 * third + 48, row3 + 12, third, "HEALTH - DR CONGO",
+           "EBOLA PASSES 12,000 IN CONGO",
+           "Congo's outbreak passes 12,021 cases and 5,904 deaths, the "
+           "fastest-growing ever recorded. The rare Bundibugyo strain has "
+           "no approved vaccine or cure.",
+           draw_virus, 2)
+
+    # Footer strip: in brief.
+    foot = 946
+    sheet.hbar(28, foot, SIDE - 56, ink, 2)
+    put_text(sheet, 28, foot + 10, "ALSO TODAY:", 2, red)
+    put_para(sheet, 28, foot + 28,
+             "De Cos is named the next ECB chief. The EU budget stalls over "
+             "a 45-billion-euro loan for Ukraine. Houthis strike the Jizan "
+             "refinery, killing one. Britain contacts 100,000 veterans. "
+             "UNCTAD sees zero growth in seaborne trade.",
+             SIDE - 56, 2, ink, 14)
+    return sheet
+
+
+def run():
+    page = assemble()
+    dest = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    os.makedirs(dest, exist_ok=True)
+    with open(os.path.join(dest, "entry.png"), "wb") as fh:
+        fh.write(to_png(page))
 
 
 if __name__ == "__main__":
-    main()
+    run()
